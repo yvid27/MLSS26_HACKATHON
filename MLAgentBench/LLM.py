@@ -547,6 +547,40 @@ def complete_text_openrouter(prompt, stop_sequences=[], model="meta-llama/llama-
     return completion
 
 
+def complete_text_ollama(prompt, stop_sequences=[], model="qwen2.5:7b-instruct", max_tokens_to_sample=4000, temperature=0.5, log_file=None, **kwargs):
+    """ Call a local Ollama instance via its OpenAI-compatible endpoint. """
+    import openai as openai_module
+
+    client = openai_module.OpenAI(
+        base_url=os.getenv("OLLAMA_HOST", "http://localhost:11434") + "/v1",
+        api_key="ollama",  # Ollama ignores this, the SDK just requires a non-empty string
+        timeout=120,
+    )
+
+    raw_request = {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": max_tokens_to_sample,
+        "stop": stop_sequences or None,
+        **kwargs,
+    }
+
+    messages = [{"role": "user", "content": prompt}]
+    response = client.chat.completions.create(messages=messages, **raw_request)
+    completion = response.choices[0].message.content or ""
+
+    if hasattr(response, "usage") and response.usage:
+        num_prompt_tokens = response.usage.prompt_tokens
+        num_sample_tokens = response.usage.completion_tokens
+    else:
+        num_prompt_tokens = 0
+        num_sample_tokens = 0
+
+    if log_file is not None:
+        log_to_file(log_file, prompt, completion, model, max_tokens_to_sample, num_prompt_tokens=num_prompt_tokens, num_sample_tokens=num_sample_tokens)
+    return completion
+
+
 MAX_RETRIES=5
 WAIT_TIME=15
 def complete_text(prompt, log_file, model, **kwargs):
@@ -558,7 +592,11 @@ def complete_text(prompt, log_file, model, **kwargs):
     while retry < MAX_RETRIES:
         retry += 1
         try:
-            if is_openrouter_model(model):
+            if model.startswith("ollama/"):
+                # Checked before the generic "/" in model branch below (CRFM),
+                # which would otherwise wrongly claim "ollama/<model>" strings.
+                completion = complete_text_ollama(prompt, stop_sequences=["Observation:"], log_file=log_file, model=model[len("ollama/"):], **kwargs)
+            elif is_openrouter_model(model):
                 completion = complete_text_openrouter(prompt, stop_sequences=["Observation:"], log_file=log_file, model=model, **kwargs)
             elif model.startswith("claude"):
                 # use anthropic API

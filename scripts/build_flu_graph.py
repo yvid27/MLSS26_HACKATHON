@@ -30,6 +30,7 @@ import re
 import sys
 from pathlib import Path
 
+import numpy as np
 from dotenv import load_dotenv
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -38,6 +39,7 @@ load_dotenv(override=True)  # also try CWD as fallback
 sys.path.insert(0, _PROJECT_ROOT)
 
 from falkordb import FalkorDB
+from sentence_transformers import SentenceTransformer
 
 from MLAgentBench.LLM import complete_text
 from MLAgentBench.schema import LLMError
@@ -47,6 +49,29 @@ LOG_DIR = Path(_PROJECT_ROOT) / "logs" / "build_flu_graph"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 CHUNK_SIZE = 512
 OVERLAP = 64
+
+# Same embedding model as scripts/build_flu_rag.py -- reused here to find
+# *candidate* duplicate entity names extracted across chunks/papers ("WMT 2014
+# English-to-German" vs "...translation task"), and, at query time
+# (agent_specialized.py::_query_flu_graph), to match queries semantically
+# instead of by literal substring.
+#
+# Embedding similarity alone is NOT a reliable signal for "is this the same
+# entity" on short names: measured cosine similarity for "GRU" vs "Gated
+# Recurrent Unit" (same entity) is ~0.19, while "WMT 2014 English-to-German"
+# vs "WMT 2014 English-to-French" (different entities) is ~0.83 -- the
+# same-entity and different-entity ranges overlap, so no fixed threshold can
+# separate them. Embeddings are used here only to generate *candidates*
+# (recall-oriented, DEDUP_CANDIDATE_MAX_DIST is deliberately loose); an LLM
+# call makes the actual same/different judgment for each candidate pair.
+#
+# Distance is Euclidean, not cosine -- mathematically equivalent ranking for
+# L2-normalized vectors (euclidean^2 = 2 - 2*cosine), so this is just a unit
+# change, not a behavior change. Holds only as long as embeddings stay
+# normalized (normalize_embeddings=True below); revisit if that ever changes.
+EMBED_MODEL_NAME = "all-MiniLM-L6-v2"
+DEDUP_CANDIDATE_MAX_DIST = 0.894  # equivalent to cosine >= 0.6 for normalized vectors
+DEDUP_MAX_CANDIDATES = 3  # cap LLM judgment calls per new entity
 
 # Schema kept narrow on purpose: open-ended extraction on a domain this small
 # produces a noisy, inconsistent graph. Expand only if a real query needs a
@@ -68,6 +93,18 @@ doesn't clearly fit. If nothing fits, return {{"nodes": [], "relationships": []}
 
 Text:
 {text}
+"""
+
+DEDUP_PROMPT = """Are these two names referring to the same real-world {node_type} in the context \
+of flu/epidemiological forecasting research?
+
+A: {name_a}
+B: {name_b}
+
+Respond with ONLY valid JSON (no prose, no markdown fences): \
+{{"same": true_or_false, "canonical_name": "..."}}
+If they are the same, canonical_name should be whichever of the two is clearer or more complete.
+If they are not the same, canonical_name should just repeat B.
 """
 
 
@@ -118,16 +155,86 @@ def extract_graph(text: str, model: str, log_file: str) -> dict:
     return {"nodes": nodes, "relationships": rels}
 
 
-def load_into_graph(graph, data: dict, paper: str):
+def _llm_same_entity(name_a: str, name_b: str, node_type: str, dedup_model: str) -> str | None:
+    """Ask the LLM whether name_a and name_b are the same real-world entity.
+    Returns the canonical name to use if they are, None otherwise (fail-safe:
+    treat unparseable/uncertain responses as "not the same" so a bad LLM call
+    can only cost a duplicate node, never silently merge unrelated entities).
+    """
+    prompt = DEDUP_PROMPT.format(node_type=node_type, name_a=name_a, name_b=name_b)
+    log_file = str(LOG_DIR / "dedup.log")
+    try:
+        raw = complete_text(prompt=prompt, log_file=log_file, model=dedup_model, max_tokens_to_sample=200)
+        data = extract_json(raw)
+    except (LLMError, ValueError, json.JSONDecodeError):
+        return None
+    if data.get("same") and data.get("canonical_name"):
+        return data["canonical_name"]
+    return None
+
+
+def get_or_create_node(
+    graph, name: str, node_type: str, embed_model, cache: dict, dedup_model: str, aliases: dict,
+) -> str:
+    """Resolve `name` to a canonical node of `node_type`. `cache` is a
+    {node_type: [(name, embedding)]} dict of canonical entities that persists
+    across the whole run (passed in from main()), so dedup works across chunks
+    and papers, not just within one. `aliases` is a {node_type: {raw_name:
+    canonical_name}} memo so a repeated alternate phrasing only costs one LLM
+    judgment call, not one per occurrence.
+
+    Embedding similarity alone can't tell "same entity, different phrasing"
+    apart from "different entity, similar phrasing" for short names (see the
+    module docstring/comments above) -- so it's used only to shortlist
+    candidates (DEDUP_CANDIDATE_MAX_DIST, recall-oriented), and an LLM call
+    (`dedup_model`, typically a free local Ollama model -- this runs far more
+    often than extraction) makes the actual merge decision for each candidate,
+    capped at DEDUP_MAX_CANDIDATES per new name to bound cost.
+    """
+    bucket = cache.setdefault(node_type, [])
+    alias_bucket = aliases.setdefault(node_type, {})
+
+    if name in alias_bucket:
+        return alias_bucket[name]
+    for existing_name, _ in bucket:
+        if existing_name == name:
+            return name  # exact repeat of a canonical name -- nothing to resolve
+
+    embedding = embed_model.encode(name, normalize_embeddings=True)
+    candidates = sorted(
+        ((n, float(np.linalg.norm(embedding - e))) for n, e in bucket),
+        key=lambda pair: pair[1],  # ascending -- smaller distance = more similar
+    )
+    for existing_name, dist in candidates[:DEDUP_MAX_CANDIDATES]:
+        if dist > DEDUP_CANDIDATE_MAX_DIST:
+            break  # sorted ascending -- no remaining candidate can pass either
+        canonical = _llm_same_entity(name, existing_name, node_type, dedup_model)
+        if canonical:
+            alias_bucket[name] = canonical
+            return canonical
+
+    graph.query(
+        f"MERGE (n:{node_type} {{name: $name}}) SET n.embedding = $embedding",
+        {"name": name, "embedding": embedding.tolist()},
+    )
+    bucket.append((name, embedding))
+    return name
+
+
+def load_into_graph(graph, data: dict, paper: str, embed_model, cache: dict, dedup_model: str, aliases: dict):
     for n in data["nodes"]:
-        graph.query(f"MERGE (n:{n['type']} {{name: $name}})", {"name": n["name"]})
+        get_or_create_node(graph, n["name"], n["type"], embed_model, cache, dedup_model, aliases)
     for r in data["relationships"]:
+        # Relationships sometimes reference an entity the LLM didn't also list
+        # under "nodes" -- get_or_create_node() creates it on demand if so.
+        source = get_or_create_node(graph, r["source"], r["source_type"], embed_model, cache, dedup_model, aliases)
+        target = get_or_create_node(graph, r["target"], r["target_type"], embed_model, cache, dedup_model, aliases)
         graph.query(
             f"MERGE (a:{r['source_type']} {{name: $source}}) "
             f"MERGE (b:{r['target_type']} {{name: $target}}) "
             f"MERGE (a)-[rel:{r['type']}]->(b) "
             f"SET rel.paper = $paper",
-            {"source": r["source"], "target": r["target"], "paper": paper},
+            {"source": source, "target": target, "paper": paper},
         )
 
 
@@ -139,6 +246,16 @@ def main():
         help="Model used for entity/relationship extraction (routed through OpenRouter via "
              "MLAgentBench.LLM.complete_text). Runs once offline, not per-query. Free models "
              "vary a lot in how reliably they return clean JSON for this.",
+    )
+    parser.add_argument(
+        "--dedup-model",
+        default=None,
+        help="Model used for the same-entity judgment calls during dedup (see "
+             "DEDUP_CANDIDATE_MAX_DIST). Defaults to --model. Tried free local Ollama models "
+             "(qwen2.5:7b-instruct, llama3.1:8b) here first to save cost, since this runs far "
+             "more often than extraction -- both failed obvious cases (llama3.1:8b couldn't even "
+             "tell 'self-attention' and 'Self-attention' are the same entity), so this judgment "
+             "call needs --model's reliability, not a cheaper one.",
     )
     parser.add_argument(
         "--no-reset",
@@ -154,6 +271,7 @@ def main():
              "running the full corpus.",
     )
     args = parser.parse_args()
+    dedup_model = args.dedup_model or args.model
 
     host = os.getenv("FALKORDB_HOST", "localhost")
     port = int(os.getenv("FALKORDB_PORT", "6379"))
@@ -162,9 +280,24 @@ def main():
     db = FalkorDB(host=host, port=port)
     graph = db.select_graph(graph_name)
 
+    print(f"Loading embedding model ({EMBED_MODEL_NAME})...", flush=True)
+    embed_model = SentenceTransformer(EMBED_MODEL_NAME)
+    cache: dict[str, list[tuple[str, np.ndarray]]] = {}
+    aliases: dict[str, dict[str, str]] = {}
+
     if not args.no_reset:
         print(f"Resetting graph '{graph_name}'...")
         graph.query("MATCH (n) DETACH DELETE n")
+    else:
+        # Seed the dedup cache from existing nodes so appending more papers
+        # still dedupes against what's already in the graph, not just within
+        # this run.
+        for node_type in ALLOWED_NODES:
+            result = graph.query(f"MATCH (n:{node_type}) WHERE n.embedding IS NOT NULL RETURN n.name, n.embedding")
+            cache[node_type] = [(name, np.array(emb)) for name, emb in result.result_set]
+        seeded = sum(len(v) for v in cache.values())
+        if seeded:
+            print(f"Seeded dedup cache with {seeded} existing nodes (--no-reset).", flush=True)
 
     files = sorted(MD_DIR.glob("*.md"))
     if args.limit:
@@ -183,13 +316,15 @@ def main():
                 failed_chunks += 1
                 print(f"    chunk {i}: extraction failed -- {e}", flush=True)
                 continue
-            load_into_graph(graph, data, f.stem)
+            load_into_graph(graph, data, f.stem, embed_model, cache, dedup_model, aliases)
             total_nodes += len(data["nodes"])
             total_rels += len(data["relationships"])
             print(f"    chunk {i}: +{len(data['nodes'])} nodes, +{len(data['relationships'])} relationships", flush=True)
 
-    print(f"\nDone. Extracted ~{total_nodes} nodes, ~{total_rels} relationships "
-          f"into graph '{graph_name}' ({failed_chunks} chunks failed extraction).", flush=True)
+    unique_nodes = sum(len(v) for v in cache.values())
+    print(f"\nDone. Extracted ~{total_nodes} node mentions, ~{total_rels} relationship mentions "
+          f"({unique_nodes} unique nodes after dedup) into graph '{graph_name}' "
+          f"({failed_chunks} chunks failed extraction).", flush=True)
     print(f"Verify with: redis-cli -p {port} GRAPH.QUERY {graph_name} \"MATCH (n) RETURN count(n)\"", flush=True)
 
 

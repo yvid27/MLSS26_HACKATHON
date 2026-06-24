@@ -53,6 +53,7 @@ Configured in `configs/agents.yaml`, system prompts in `agent_specialized.py`, r
 - `scripts/run_autoresearch_scientific.sh <agent> <iterations>` — launch orchestrator loop
 - `scripts/start_dashboard.sh` — starts both backend + frontend
 - `scripts/start_falkordb.sh` — starts the FalkorDB knowledge graph (Flu Literature Context RAG, see below)
+- `scripts/start_ollama.sh` — starts the local Ollama LLM used for the `graph_summary` narration (see below)
 - `scripts/build_flu_graph.py` — builds the FalkorDB graph from `literature_flu_md/` (see below)
 
 ## Literature
@@ -128,25 +129,51 @@ backend.
 ### Pipeline
 
 1. **Start FalkorDB**: `bash scripts/start_falkordb.sh` (Docker; graph on `localhost:6379`, browser UI on `localhost:3001`)
-2. **Build the graph** (offline, run once / re-run after literature changes): `python scripts/build_flu_graph.py`
+2. **Start Ollama** (free local LLM, used for the `graph_summary` narration below -- not for dedup,
+   see why): `bash scripts/start_ollama.sh` (Docker; pulls `OLLAMA_MODEL` from `.env`, default
+   `qwen2.5:7b-instruct`, on first run)
+3. **Build the graph** (offline, run once / re-run after literature changes): `python scripts/build_flu_graph.py`
    - Chunks `literature_flu_md/*.md` the same way as `build_flu_rag.py`
-   - Per chunk, calls `MLAgentBench.LLM.complete_text()` (the same OpenRouter-routed, retrying LLM
-     call used everywhere else in this project) with a prompt asking for entities/relationships as
-     JSON; parses and validates the JSON against a fixed whitelist before writing
+   - Per chunk, calls `MLAgentBench.LLM.complete_text()` (the same retrying LLM call used everywhere
+     else in this project) with a prompt asking for entities/relationships as JSON; parses and
+     validates the JSON against a fixed whitelist before writing
    - Schema is intentionally narrow: nodes `{Model, Dataset, Country, Metric, Method, Paper}`,
      relationships `{EVALUATED_ON, ACHIEVES, USES_METHOD, CITES, COMPARED_TO}` — open-ended
      extraction on a corpus this small produces a noisy graph
    - Free models are unreliable here (invalid JSON, or just don't support function calling well
      enough for clean structured output) — `--model openai/gpt-4o-mini` (default, set via
      `GRAPH_BUILD_MODEL` in `.env`) is cheap and far more consistent for this one-time offline step
-   - Clears and rebuilds the graph each run (`--no-reset` to skip)
-3. **Query (hybrid)**: `search_flu_context_rag(query, k=5)` in `MLAgentBench/agents/agent_specialized.py`
-   - Returns `{"vector_hits": [...], "graph_context": "...", "combined_context": "..."}`
+   - **Entity dedup**: each extracted node is embedded with `sentence-transformers/all-MiniLM-L6-v2`
+     (same model as `build_flu_rag.py`). Embedding distance alone is *not* a reliable same-entity
+     signal for short names (measured: "GRU" vs "Gated Recurrent Unit" = 0.19 cosine similarity,
+     while "WMT 2014 English-to-German" vs "...English-to-French", different entities, = 0.83 — the
+     ranges overlap, no threshold separates them) — so embeddings only shortlist *candidates*
+     (Euclidean distance ≤ `DEDUP_CANDIDATE_MAX_DIST`, capped at `DEDUP_MAX_CANDIDATES` per new
+     name), and an LLM call (`--dedup-model`, defaults to `--model`) makes the actual same/different
+     judgment per candidate. Tried free local Ollama models here first (`qwen2.5:7b-instruct`,
+     `llama3.1:8b`) to cut cost, since this runs far more often than extraction — both failed
+     obvious cases (`llama3.1:8b` couldn't even tell "self-attention" and "Self-attention" are the
+     same entity), so this stays on `--model`'s reliability. Decisions are logged to
+     `logs/build_flu_graph/dedup.log`.
+   - Clears and rebuilds the graph each run (`--no-reset` to skip; seeds the dedup cache from
+     existing nodes first so appending more papers still dedupes against what's already there)
+4. **Query (hybrid)**: `search_flu_context_rag(query, k=5)` in `MLAgentBench/agents/agent_specialized.py`
+   - Returns `{"vector_hits": [...], "graph_context": "...", "graph_summary": "...", "combined_context": "..."}`
    - `vector_hits` — same FAISS search as `search_medical_literature(..., task="flu")`
-   - `graph_context` — keyword-matched Cypher: extracts query tokens, matches against node names
-     (case-insensitive substring), returns the 1-hop neighborhood of matches. No LLM call needed
-     for retrieval at all — deterministic, free, instant.
-   - Degrades to vector-only (empty `graph_context`) if FalkorDB is unreachable — never raises
+   - `graph_context` — **semantic** matching: embeds the query with the same MiniLM model, compares
+     against every node's stored `embedding` property (Euclidean distance — mathematically
+     equivalent ranking to cosine for L2-normalized vectors, `euclidean² = 2 - 2·cosine`; top 5
+     within `_FLU_GRAPH_MATCH_MAX_DIST`), then expands 1 hop from those matches. Catches
+     synonyms/paraphrasing a literal substring match would miss ("GRU" vs "Gated Recurrent Unit").
+     No LLM call needed for this part — deterministic given the embedding model, free, fast
+     (in-memory comparison over a few hundred nodes).
+   - `graph_summary` — a 1-2 sentence narration of `graph_context` via Ollama (`_synthesize_graph_context()`),
+     purely additive: skipped (no LLM call) if `graph_context` is empty, and degrades to `""` if
+     Ollama is unreachable. `graph_context` itself is never replaced or altered by this.
+   - Falls back to the older substring/keyword Cypher match if the graph predates the embeddings
+     change (no `embedding` property on its nodes yet) — `_query_flu_graph_substring()` in `agent_specialized.py`
+   - Degrades to vector-only (empty `graph_context`/`graph_summary`) if FalkorDB, the embedding
+     model, or Ollama is unreachable — never raises
 
 ### Call sites
 
@@ -156,7 +183,9 @@ backend.
 
 ### Config
 
-`FALKORDB_HOST`, `FALKORDB_PORT`, `FALKORDB_GRAPH_NAME`, `GRAPH_BUILD_MODEL` in `.env` (see `.env.example`). The Literature RAG (PixelRAG, visual) is untouched by this — it has no extracted text/entities to build a graph from today.
+`FALKORDB_HOST`, `FALKORDB_PORT`, `FALKORDB_GRAPH_NAME`, `GRAPH_BUILD_MODEL`, `OLLAMA_HOST`,
+`OLLAMA_MODEL` in `.env` (see `.env.example`). The Literature RAG (PixelRAG, visual) is untouched by
+this — it has no extracted text/entities to build a graph from today.
 
 ## No CI / No tests / No lint / No typecheck
 
